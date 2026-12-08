@@ -8,6 +8,7 @@ on macOS whose browser-to-WebClient protocol handler is unreliable.
 import argparse
 import json
 import os
+import select
 import subprocess
 import sys
 from typing import Dict, Iterable, Optional, Tuple
@@ -109,14 +110,21 @@ def main() -> int:
 
     opener = make_opener(server, args.user, args.password)
     try:
+        projects = get_json(opener, f"{server}/v2/projects")
         if not project_id:
-            projects = get_json(opener, f"{server}/v2/projects")
             project_id = choose(
                 [(project["project_id"], f"{project['name']}  [{project.get('status', 'unknown')}]") for project in projects],
                 "プロジェクト番号",
             )
             if not project_id:
                 return 0
+        selected_project = next(
+            (project for project in projects if project.get("project_id") == project_id),
+            None,
+        )
+        if selected_project is None:
+            print(f"指定されたプロジェクトが見つかりません: {project_id}", file=sys.stderr)
+            return 2
 
         nodes = get_json(opener, f"{server}/v2/projects/{project_id}/nodes")
         links = get_json(opener, f"{server}/v2/projects/{project_id}/links")
@@ -133,8 +141,11 @@ def main() -> int:
         if not link_id:
             return 0
 
-    selected = next((link for link in links if link["link_id"] == link_id), None)
-    title = link_label(selected, names) if selected else link_id
+    selected = next((link for link in links if link.get("link_id") == link_id), None)
+    if selected is None:
+        print(f"指定されたリンクが見つかりません: {link_id}", file=sys.stderr)
+        return 2
+    title = link_label(selected, names)
     # This course server is GNS3 2.2.  In the v2 API, capture must first be
     # enabled through start_capture, then read from /pcap.  The /capture/stream
     # endpoint exists only in the v3 API and returns 404 on this server.
@@ -192,11 +203,21 @@ def main() -> int:
             wireshark.stdin.write(first_chunk)
             wireshark.stdin.flush()
             while True:
+                if wireshark.poll() is not None:
+                    break
+                readable, _, _ = select.select([response], [], [], 0.5)
+                if wireshark.poll() is not None:
+                    break
+                if not readable:
+                    continue
                 chunk = response.read1(65536)
                 if not chunk:
                     break
                 wireshark.stdin.write(chunk)
                 wireshark.stdin.flush()
+            if wireshark.poll() is not None:
+                print("Wiresharkが終了したため、キャプチャを停止します。")
+                return 0 if wireshark.returncode == 0 else 1
     except KeyboardInterrupt:
         print("\nキャプチャを停止しました。")
     except (HTTPError, URLError, TimeoutError, BrokenPipeError) as error:
@@ -204,7 +225,10 @@ def main() -> int:
         return 1
     finally:
         if wireshark and wireshark.stdin:
-            wireshark.stdin.close()
+            try:
+                wireshark.stdin.close()
+            except BrokenPipeError:
+                pass
         if capture_started_here:
             try:
                 post_empty(opener, f"{capture_base}/stop_capture")
